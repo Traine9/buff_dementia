@@ -1,12 +1,12 @@
 local api = require("api")
 local michaelClientLib = require("buff_dementia/michael_client")
 
-local staticBuffList = require("buff_dementia/static_buff_list")
+local SettingsFile = require("buff_dementia/settings_file")
 
 local buff_dementia = {
     name = "Buff Dementia",
     author = "Iridiscent",
-    version = "2.2.0",
+    version = "2.4.0",
     desc = "Configurable buff bar"
 }
 
@@ -14,7 +14,6 @@ local buff_dementia = {
 -- doubles as the shared profile, so this list must not contain per_character
 -- or characters (those live only at the root).
 local DEFAULT_SETTINGS = {
-    enabled = true,
     x = 300,
     y = 300,
     icon_size = 36,
@@ -26,15 +25,21 @@ local DEFAULT_SETTINGS = {
     }
 }
 
+local settingsFile = SettingsFile.New("buff_dementia", "Buff Dementia")
+
 -- Bar state
 local settingsRoot      -- persisted table: shared profile + per_character + characters
 local settings          -- active profile (settingsRoot, or settingsRoot.characters[key])
 local characterKey      -- lowercase character name, nil until the player unit resolves
 local barWindow
-local iconSlots = {}
+local iconSlots = {}        -- pool: slots past the last tracked group stay hidden
 local INACTIVE_ALPHA = 0.3
 local updateTimer = 0
-local UPDATE_INTERVAL = 1000
+local UPDATE_INTERVAL = 200
+local nameTimer = 0
+local NAME_INTERVAL = 1000
+local PIN_SETTLE_MS = 5000
+local pinLeft = nil         -- ms the bar is still being pinned, nil = not pinned
 local activeBuffs = {}
 
 -- Config state
@@ -42,8 +47,8 @@ local settingsWindow
 local configGroups = {}
 local currentGroupIndex = 1
 local suppressNameChange = false
-local allBuffs = {}
-local allBuffsById = {}
+local allBuffs = nil        -- buffs offered in the list, by name; nil until the window opens
+local allBuffsById = {}     -- debuffs included, for ids that are tracked already
 local ddsData = {}
 local filteredBuffs = {}
 local buffScrollList
@@ -143,21 +148,20 @@ local function ResolvePlayerName()
     return nil
 end
 
-local function DeepCopyGroups(source, asString)
+-- Ids come out as numbers whatever they were saved as
+local function DeepCopyGroups(source)
     local copy = {}
     if not source then return copy end
     for _, entry in ipairs(source) do
-        local rawId = tonumber(entry.icon_id) or 0
         local group = {
-            icon_id = asString and string.format("%d", rawId) or rawId,
+            icon_id = tonumber(entry.icon_id) or 0,
             buff_ids = {},
             name = entry.name or "",
             show_only_miss = entry.show_only_miss or false
         }
         if entry.buff_ids then
             for _, bid in ipairs(entry.buff_ids) do
-                local rawBid = tonumber(bid) or 0
-                table.insert(group.buff_ids, asString and string.format("%d", rawBid) or rawBid)
+                table.insert(group.buff_ids, tonumber(bid) or 0)
             end
         end
         table.insert(copy, group)
@@ -169,69 +173,73 @@ end
 -- Bar UI
 ------------------------------------------------------------------------
 
-local function BuildBar()
-    for i = 1, #iconSlots do
-        if iconSlots[i].timeLabel then
-            iconSlots[i].timeLabel:Show(false)
-            api.Interface:Free(iconSlots[i].timeLabel)
-        end
-        if iconSlots[i].icon then
-            iconSlots[i].icon:Show(false)
-            api.Interface:Free(iconSlots[i].icon)
-        end
-    end
-    iconSlots = {}
+local function GetTooltipIconPath(buffId)
+    if not buffId or buffId <= 0 then return nil end
+    local tooltip = api.Ability:GetBuffTooltip(buffId)
+    return tooltip and tooltip.path or nil
+end
 
-    local tracked = settings.tracked_icons
-    if not tracked or #tracked == 0 then
-        if barWindow then barWindow:Show(false) end
+local function PlaceBar()
+    barWindow:RemoveAllAnchors()
+    barWindow:AddAnchor("TOPLEFT", "UIParent", settings.x, settings.y)
+end
+
+local function CreateSlot(index)
+    local icon = CreateItemIconButton("btwIcon" .. index, barWindow)
+    F_SLOT.ApplySlotSkin(icon, icon.back, SLOT_STYLE.BUFF)
+    icon:Clickable(false)
+
+    local timeLabel = barWindow:CreateChildWidget("label", "btwTime" .. index, 0, true)
+    timeLabel:AddAnchor("CENTER", icon, "CENTER", 0, 0)
+    timeLabel.style:SetAlign(ALIGN.CENTER)
+    timeLabel.style:SetShadow(true)
+    timeLabel.style:SetOutline(true)
+    timeLabel.style:SetColor(1, 1, 1, 1)
+
+    return { icon = icon, timeLabel = timeLabel }
+end
+
+-- Lays the bar out for the active profile. Widgets are never destroyed by the
+-- client, so slots are reused instead of created again.
+local function BuildBar()
+    local tracked = settings.tracked_icons or {}
+    local count = #tracked
+    for i = count + 1, #iconSlots do
+        iconSlots[i].icon:Show(false)
+        iconSlots[i].timeLabel:Show(false)
+    end
+    if count == 0 then
+        barWindow:Show(false)
         return
     end
 
     local iconSize = settings.icon_size
     local spacing = settings.icon_spacing
-    local count = #tracked
     local perRow = settings.buffs_per_row or 0
     if perRow <= 0 then perRow = count end
 
     for i = 1, count do
-        local entry = tracked[i]
-
-        local icon = CreateItemIconButton("btwIcon" .. i, barWindow)
-        icon:Show(true)
-        F_SLOT.ApplySlotSkin(icon, icon.back, SLOT_STYLE.BUFF)
-        icon:SetExtent(iconSize, iconSize)
-        icon:Clickable(false)
+        local slot = iconSlots[i]
+        if not slot then
+            slot = CreateSlot(i)
+            iconSlots[i] = slot
+        end
 
         local col = (i - 1) % perRow
         local row = math.floor((i - 1) / perRow)
-        local offsetX = col * (iconSize + spacing)
-        local offsetY = row * (iconSize + spacing)
-        icon:AddAnchor("TOPLEFT", barWindow, offsetX, offsetY)
+        slot.icon:SetExtent(iconSize, iconSize)
+        slot.icon:RemoveAllAnchors()
+        slot.icon:AddAnchor("TOPLEFT", barWindow, col * (iconSize + spacing), row * (iconSize + spacing))
 
-        local cachedPath = nil
-        local numIconId = tonumber(entry.icon_id) or 0
-        if numIconId > 0 then
-            local tooltip = api.Ability:GetBuffTooltip(numIconId)
-            if tooltip and tooltip.path then
-                cachedPath = tooltip.path
-                F_SLOT.SetIconBackGround(icon, cachedPath)
-            end
-        end
+        slot.cachedPath = GetTooltipIconPath(tracked[i].icon_id)
+        -- No path draws the empty slot
+        F_SLOT.SetIconBackGround(slot.icon, slot.cachedPath)
+        slot.icon:SetAlpha(INACTIVE_ALPHA)
+        slot.icon:Show(true)
 
-        icon:SetAlpha(INACTIVE_ALPHA)
-
-        local timeLabel = barWindow:CreateChildWidget("label", "btwTime" .. i, 0, true)
-        timeLabel:SetText("")
-        timeLabel:AddAnchor("CENTER", icon, "CENTER", 0, 0)
-        timeLabel.style:SetFontSize(settings.font_size)
-        timeLabel.style:SetAlign(ALIGN.CENTER)
-        timeLabel.style:SetShadow(true)
-        timeLabel.style:SetOutline(true)
-        timeLabel.style:SetColor(1, 1, 1, 1)
-        timeLabel:Show(false)
-
-        iconSlots[i] = { icon = icon, timeLabel = timeLabel, cachedPath = cachedPath }
+        slot.timeLabel.style:SetFontSize(settings.font_size)
+        slot.timeLabel:SetText("")
+        slot.timeLabel:Show(false)
     end
 
     local cols = math.min(count, perRow)
@@ -277,10 +285,7 @@ local function BindProfile(force)
     if target == settings and not force then return false end
 
     settings = ApplyDefaults(target)
-    if barWindow then
-        barWindow:RemoveAllAnchors()
-        barWindow:AddAnchor("TOPLEFT", "UIParent", settings.x, settings.y)
-    end
+    PlaceBar()
     BuildBar()
     updateTimer = UPDATE_INTERVAL -- force an immediate buff check next frame
     return true
@@ -290,14 +295,33 @@ end
 -- Per-frame update
 ------------------------------------------------------------------------
 
+-- With UI scaling on, an anchor set while the client is still loading lands
+-- elsewhere and stays there, so it is set again every frame until the world has
+-- been live for PIN_SETTLE_MS. Dragging the bar ends the pinning.
+local function PinBar(dt)
+    PlaceBar()
+    -- The player has a screen position only once the world is loaded
+    local x = api.Unit:GetUnitScreenPosition("player")
+    if type(x) == "number" and x == x and math.abs(x) < math.huge then
+        pinLeft = pinLeft - dt
+        if pinLeft <= 0 then pinLeft = nil end
+    end
+end
+
 local function OnUpdate(dt)
+    if not barWindow then return end
+    settingsFile:Tick(dt)
+    if pinLeft then PinBar(dt) end
+
     updateTimer = updateTimer + dt
+    nameTimer = nameTimer + dt
     if updateTimer < UPDATE_INTERVAL then return end
     updateTimer = 0
 
     -- The character name is usually not readable at load time, so keep trying
     -- once a second until it resolves, then switch to that character's profile.
-    if settingsRoot and settingsRoot.per_character and not characterKey then
+    if settingsRoot.per_character and not characterKey and nameTimer >= NAME_INTERVAL then
+        nameTimer = 0
         local name = ResolvePlayerName()
         if name then
             characterKey = string.lower(name)
@@ -307,11 +331,11 @@ local function OnUpdate(dt)
                 -- write the shared profile's groups into this character's.
                 RefreshConfigUI()
             end
-            api.SaveSettings()
+            settingsFile:RequestSave()
         end
     end
 
-    local tracked = settings and settings.tracked_icons
+    local tracked = settings.tracked_icons
     if not tracked or #tracked == 0 then return end
 
     -- Mark all entries as stale, then update in-place to avoid table churn
@@ -322,6 +346,7 @@ local function OnUpdate(dt)
         if buff and buff.buff_id then
             local id = math.floor(tonumber(buff.buff_id) or 0)
             local t = buff.timeLeft or 0
+            if buff.timeUnit == "sec" then t = t * 1000 end
             local existing = activeBuffs[id]
             if existing == nil then
                 activeBuffs[id] = { timeLeft = t, path = buff.path }
@@ -345,7 +370,7 @@ local function OnUpdate(dt)
         local matchedPath = nil
         if entry.buff_ids then
             for _, bid in ipairs(entry.buff_ids) do
-                local info = activeBuffs[tonumber(bid)]
+                local info = activeBuffs[bid]
                 if info then
                     if lowestTime == nil or info.timeLeft < lowestTime then
                         lowestTime = info.timeLeft
@@ -386,21 +411,23 @@ end
 -- Config: buff data
 ------------------------------------------------------------------------
 
+-- Loaded when the config window first opens: the bar works without the names
 local function InitBuffData()
+    local staticBuffList = require("buff_dementia/static_buff_list")
+    ddsData = staticBuffList.ddsData
     allBuffs = {}
     allBuffsById = {}
-    ddsData = staticBuffList.ddsData or {}
     for _, buff in ipairs(staticBuffList.ALL_BUFFS) do
-        local entry = {
-            id = buff.id,
-            name = buff.name,
-            iconPath = GetBuffIconPath(buff.id)
-        }
-        table.insert(allBuffs, entry)
-        allBuffsById[buff.id] = entry
+        buff.lowerName = string.lower(buff.name)
+        allBuffsById[buff.id] = buff
+        -- The bar reads buffs only, so a debuff would never light up
+        if staticBuffList.category[buff.id] ~= "Debuff" then
+            table.insert(allBuffs, buff)
+        end
     end
     table.sort(allBuffs, function(a, b)
-        return string.lower(a.name) < string.lower(b.name)
+        if a.lowerName ~= b.lowerName then return a.lowerName < b.lowerName end
+        return a.id < b.id
     end)
 end
 
@@ -448,13 +475,8 @@ local function SetIconForCurrentGroup(buffId)
 end
 
 local function SaveConfig(skipRebuild)
-    settings.tracked_icons = DeepCopyGroups(configGroups, true)
-    if perRowEditBox then
-        local val = tonumber(perRowEditBox:GetText()) or 0
-        if val < 0 then val = 0 end
-        settings.buffs_per_row = val
-    end
-    api.SaveSettings()
+    settings.tracked_icons = DeepCopyGroups(configGroups)
+    settingsFile:RequestSave()
     if not skipRebuild then
         BuildBar()
         updateTimer = UPDATE_INTERVAL -- force immediate buff check on next frame
@@ -473,33 +495,31 @@ local UpdateGroupDropdown
 local CreateConfigWindow
 
 local function DataSetFunc(subItem, data, setValue)
-    if setValue then
-        subItem.buffId = data.id
-
-        local formattedText = string.format(
-            "%s |cFFFFE4B5[%d]|r",
-            data.name,
-            data.id
-        )
-        subItem.textbox:SetText(formattedText)
-
-        if data.iconPath then
-            F_SLOT.SetIconBackGround(subItem.subItemIcon, data.iconPath)
-        end
-
-        -- Checkmark: tracked in current group?
-        local isTracked = IsBuffInCurrentGroup(data.id)
-        if isTracked then
-            subItem.checkmarkIcon:SetCoords(852, 49, 15, 15)
-        else
-            subItem.checkmarkIcon:SetCoords(832, 49, 15, 15)
-        end
-        subItem.checkmarkIcon:Show(true)
-
-        -- Gold border: is this the display icon?
-        local isIcon = IsBuffIconForCurrentGroup(data.id)
-        subItem.iconBorder:Show(isIcon)
+    subItem.subItemIcon:Show(setValue)
+    subItem.checkmarkIcon:Show(setValue)
+    if not setValue then
+        -- A row past the end of the list
+        subItem.buffId = nil
+        subItem.textbox:SetText("")
+        subItem.iconBorder:Show(false)
+        return
     end
+
+    if subItem.buffId ~= data.id then
+        subItem.buffId = data.id
+        subItem.textbox:SetText(string.format("%s |cFFFFE4B5[%d]|r", data.name, data.id))
+        F_SLOT.SetIconBackGround(subItem.subItemIcon, GetBuffIconPath(data.id) or GetTooltipIconPath(data.id))
+    end
+
+    -- Checkmark: tracked in current group?
+    if IsBuffInCurrentGroup(data.id) then
+        subItem.checkmarkIcon:SetCoords(852, 49, 15, 15)
+    else
+        subItem.checkmarkIcon:SetCoords(832, 49, 15, 15)
+    end
+
+    -- "IC" marker: is this the display icon?
+    subItem.iconBorder:Show(IsBuffIconForCurrentGroup(data.id))
 end
 
 local function LayoutSetFunc(frame, rowIndex, colIndex, subItem)
@@ -579,109 +599,77 @@ end
 -- Config: fill list with filtered buffs
 ------------------------------------------------------------------------
 
-FillBuffList = function(pageIndex, searchText)
-    if not buffScrollList then return end
-    local startingIndex = ((pageIndex - 1) * pageSize) + 1
-    buffScrollList:DeleteAllDatas()
-
-    filteredBuffs = {}
-    searchText = searchText or ""
-
+-- Buffs of the current group, in the order they were added
+local function GetGroupBuffs()
+    local result = {}
     local group = configGroups[currentGroupIndex]
-
-    if currentCategory == CATEGORY_SELECTED then
-        -- Show only buffs selected in the current group
-        if group and group.buff_ids then
-            for _, bid in ipairs(group.buff_ids) do
-                local buff = allBuffsById[bid]
-                if buff then
-                    if searchText == "" or string.find(buff.name:lower(), searchText:lower(), 1, true) then
-                        table.insert(filteredBuffs, {
-                            id = buff.id,
-                            name = buff.name,
-                            iconPath = buff.iconPath,
-                            relevanceScore = 0
-                        })
-                    end
-                else
-                    local fallbackName = "Buff #" .. string.format("%d", bid)
-                    if searchText == "" or string.find(fallbackName:lower(), searchText:lower(), 1, true) then
-                        table.insert(filteredBuffs, {
-                            id = bid,
-                            name = fallbackName,
-                            iconPath = nil,
-                            relevanceScore = 0
-                        })
-                    end
-                end
-            end
+    for _, bid in ipairs(group and group.buff_ids or {}) do
+        local buff = allBuffsById[bid]
+        if not buff then
+            local name = string.format("Buff #%d", bid)
+            buff = { id = bid, name = name, lowerName = string.lower(name) }
         end
-    else
-        -- Show all buffs
-        for _, buff in ipairs(allBuffs) do
-            if searchText == "" or string.find(buff.name:lower(), searchText:lower(), 1, true) then
-                local relevanceScore = 0
-                if searchText ~= "" then
-                    local lowerName = buff.name:lower()
-                    local lowerSearch = searchText:lower()
-                    if lowerName == lowerSearch then
-                        relevanceScore = 1000
-                    elseif lowerName:sub(1, #lowerSearch) == lowerSearch then
-                        relevanceScore = 500
-                    else
-                        relevanceScore = 100 + (100 - string.len(buff.name))
-                    end
-                end
-                table.insert(filteredBuffs, {
-                    id = buff.id,
-                    name = buff.name,
-                    iconPath = buff.iconPath,
-                    relevanceScore = relevanceScore
-                })
-            end
-        end
+        table.insert(result, buff)
     end
+    return result
+end
 
-    -- Sort by relevance then alphabetically (must happen before pagination)
-    if #filteredBuffs > 0 then
-        table.sort(filteredBuffs, function(a, b)
-            if a.relevanceScore ~= b.relevanceScore then
-                return a.relevanceScore > b.relevanceScore
+-- Best match first: the exact name, then names starting with the text, then
+-- names containing it, shorter ones first.
+local function SearchBuffs(source, searchText)
+    local result = {}
+    local score = {}
+    for _, buff in ipairs(source) do
+        local name = buff.lowerName
+        local from = string.find(name, searchText, 1, true)
+        if from then
+            if name == searchText then
+                score[buff] = 1000
+            elseif from == 1 then
+                score[buff] = 500
             else
-                return string.lower(a.name) < string.lower(b.name)
+                score[buff] = 200 - string.len(name)
             end
-        end)
-    end
-
-    -- Pagination
-    local maxPages = math.ceil(#filteredBuffs / pageSize)
-    if maxPages < 1 then maxPages = 1 end
-    buffScrollList:SetPageByItemCount(#filteredBuffs, pageSize)
-    buffScrollList.pageControl:SetPageCount(maxPages)
-    if buffScrollList.curPageIdx and buffScrollList.curPageIdx > maxPages then
-        buffScrollList:SetCurrentPage(maxPages)
-    end
-
-    -- Count label
-    if filteredCountLabel then
-        if #filteredBuffs > pageSize then
-            local startIdx = ((pageIndex - 1) * pageSize) + 1
-            local endIdx = math.min(startIdx + pageSize - 1, #filteredBuffs)
-            filteredCountLabel:SetText(string.format("Displayed: %d-%d / %d", startIdx, endIdx, #filteredBuffs))
-        else
-            filteredCountLabel:SetText(string.format("Displayed: %d", #filteredBuffs))
+            table.insert(result, buff)
         end
     end
+    table.sort(result, function(a, b)
+        if score[a] ~= score[b] then return score[a] > score[b] end
+        if a.lowerName ~= b.lowerName then return a.lowerName < b.lowerName end
+        return a.id < b.id
+    end)
+    return result
+end
 
-    -- Populate scroll list page
-    local count = 1
-    for i = startingIndex, math.min(startingIndex + pageSize - 1, #filteredBuffs) do
-        local buff = filteredBuffs[i]
-        if buff then
-            buffScrollList:InsertData(count, 1, buff, false)
-            count = count + 1
-        end
+FillBuffList = function(pageIndex)
+    if not buffScrollList then return end
+
+    local source = currentCategory == CATEGORY_SELECTED and GetGroupBuffs() or allBuffs
+    local searchText = string.lower(searchEditBox:GetText() or "")
+    filteredBuffs = searchText == "" and source or SearchBuffs(source, searchText)
+
+    -- The page control must not call back: that would fill the list again
+    local total = #filteredBuffs
+    local pageControl = buffScrollList.pageControl
+    buffScrollList.perPageItemCount = pageSize
+    pageControl:SetPageByItemCount(total, pageSize, false)
+    pageControl:SetCurrentPage(pageIndex, false)
+    local first = (pageControl:GetCurrentPageIndex() - 1) * pageSize + 1
+    local last = math.min(first + pageSize - 1, total)
+
+    if total > pageSize then
+        filteredCountLabel:SetText(string.format("Displayed: %d-%d / %d", first, last, total))
+    else
+        filteredCountLabel:SetText(string.format("Displayed: %d", total))
     end
+
+    -- InsertRowData leaves the drawing to UpdateView; InsertData redraws the
+    -- visible rows for every row it adds
+    buffScrollList:DeleteAllDatas()
+    for i = first, last do
+        buffScrollList:InsertRowData(i, 1, filteredBuffs[i])
+    end
+    buffScrollList:UpdateView()
 end
 
 ------------------------------------------------------------------------
@@ -714,10 +702,24 @@ UpdateGroupDropdown = function()
     groupDropdown:Select(math.max(currentGroupIndex, 1))
 end
 
+-- Name and checkbox of the current group
+local function RefreshGroupControls()
+    local group = configGroups[currentGroupIndex]
+    suppressNameChange = true
+    groupNameEditBox:SetText(group and group.name or "")
+    suppressNameChange = false
+    showOnlyMissCB:SetChecked(group and group.show_only_miss or false, false)
+end
+
 CommitChange = function()
     SaveConfig()
     UpdateGroupDropdown()
-    FillBuffList(buffScrollList and buffScrollList.curPageIdx or 1, searchEditBox and searchEditBox:GetText() or "")
+    if currentCategory == CATEGORY_SELECTED then
+        FillBuffList(buffScrollList:GetCurrentPageIndex())
+    else
+        -- Same buffs, only the marks changed: keep the page and the scroll
+        buffScrollList:UpdateView()
+    end
 end
 
 ------------------------------------------------------------------------
@@ -731,28 +733,18 @@ RefreshConfigUI = function()
     currentGroupIndex = 1
     currentCategory = CATEGORY_ALL
     UpdateGroupDropdown()
-    if categoryDropdown then categoryDropdown:Select(CATEGORY_ALL) end
-    if searchEditBox then searchEditBox:SetText("") end
-    if groupNameEditBox then
-        suppressNameChange = true
-        local group = configGroups[currentGroupIndex]
-        groupNameEditBox:SetText(group and group.name or "")
-        suppressNameChange = false
-    end
-    if perRowEditBox then perRowEditBox:SetText(tostring(settings.buffs_per_row or 0)) end
-    if showOnlyMissCB then
-        local group = configGroups[currentGroupIndex]
-        showOnlyMissCB:SetChecked(group and group.show_only_miss or false)
-    end
-    if perCharCB then
-        suppressPerCharChange = true
-        perCharCB:SetChecked(settingsRoot and settingsRoot.per_character or false)
-        suppressPerCharChange = false
-    end
-    FillBuffList(1, "")
+    categoryDropdown:Select(CATEGORY_ALL)
+    searchEditBox:SetText("")
+    RefreshGroupControls()
+    perRowEditBox:SetText(string.format("%d", settings.buffs_per_row or 0))
+    suppressPerCharChange = true
+    perCharCB:SetChecked(settingsRoot.per_character, false)
+    suppressPerCharChange = false
+    FillBuffList(1)
 end
 
 local function OpenConfigWindow()
+    if not allBuffs then InitBuffData() end
     if not settingsWindow then
         CreateConfigWindow()
     end
@@ -793,15 +785,8 @@ CreateConfigWindow = function()
         local idx = self:GetSelectedIndex()
         if idx and idx >= 1 and idx <= #configGroups then
             currentGroupIndex = idx
-            if groupNameEditBox then
-                suppressNameChange = true
-                groupNameEditBox:SetText(configGroups[idx].name or "")
-                suppressNameChange = false
-            end
-            if showOnlyMissCB then
-                showOnlyMissCB:SetChecked(configGroups[idx].show_only_miss or false)
-            end
-            FillBuffList(1, searchEditBox:GetText())
+            RefreshGroupControls()
+            FillBuffList(1)
         end
     end
 
@@ -814,11 +799,7 @@ CreateConfigWindow = function()
     function newBtn:OnClick()
         table.insert(configGroups, { icon_id = 0, buff_ids = {}, name = "", show_only_miss = false })
         currentGroupIndex = #configGroups
-        if groupNameEditBox then
-            suppressNameChange = true
-            groupNameEditBox:SetText("")
-            suppressNameChange = false
-        end
+        RefreshGroupControls()
         CommitChange()
     end
     newBtn:SetHandler("OnClick", newBtn.OnClick)
@@ -836,12 +817,7 @@ CreateConfigWindow = function()
                 currentGroupIndex = #configGroups
             end
             if currentGroupIndex < 1 then currentGroupIndex = 1 end
-            if groupNameEditBox then
-                suppressNameChange = true
-                local group = configGroups[currentGroupIndex]
-                groupNameEditBox:SetText(group and group.name or "")
-                suppressNameChange = false
-            end
+            RefreshGroupControls()
             CommitChange()
         end
     end
@@ -904,7 +880,7 @@ CreateConfigWindow = function()
         if idx and idx ~= currentCategory then
             currentCategory = idx
             searchEditBox:SetText("")
-            FillBuffList(1, "")
+            FillBuffList(1)
         end
     end
 
@@ -930,7 +906,7 @@ CreateConfigWindow = function()
             currentCategory = CATEGORY_ALL
             categoryDropdown:Select(CATEGORY_ALL)
         end
-        FillBuffList(1, text)
+        FillBuffList(1)
     end
     searchEditBox:SetHandler("OnTextChanged", searchEditBox.OnTextChanged)
 
@@ -951,7 +927,10 @@ CreateConfigWindow = function()
     perRowEditBox:SetText(tostring(settings.buffs_per_row or 0))
 
     function perRowEditBox:OnTextChanged()
-        SaveConfig(false)
+        local value = math.max(math.floor(tonumber(self:GetText()) or 0), 0)
+        if value == settings.buffs_per_row then return end
+        settings.buffs_per_row = value
+        SaveConfig()
     end
     perRowEditBox:SetHandler("OnTextChanged", perRowEditBox.OnTextChanged)
 
@@ -1072,13 +1051,11 @@ CreateConfigWindow = function()
         showOnlyMissCB[s[1]](showOnlyMissCB, bg)
     end
 
-    local group = configGroups[currentGroupIndex]
-    showOnlyMissCB:SetChecked(group and group.show_only_miss or false)
-
     function showOnlyMissCB:OnCheckChanged()
         local g = configGroups[currentGroupIndex]
-        if not g then return end
-        g.show_only_miss = self:GetChecked()
+        local checked = self:GetChecked() and true or false
+        if not g or g.show_only_miss == checked then return end
+        g.show_only_miss = checked
         CommitChange()
     end
     showOnlyMissCB:SetHandler("OnCheckChanged", showOnlyMissCB.OnCheckChanged)
@@ -1118,20 +1095,15 @@ CreateConfigWindow = function()
     end
     perCharCB:AddAnchor("TOPLEFT", settingsWindow, leftPad, rowY)
 
-    suppressPerCharChange = true
-    perCharCB:SetChecked(settingsRoot and settingsRoot.per_character or false)
-    suppressPerCharChange = false
-
     function perCharCB:OnCheckChanged()
         if suppressPerCharChange then return end
-        if not settingsRoot then return end
         settingsRoot.per_character = self:GetChecked() and true or false
         if settingsRoot.per_character and not characterKey then
             local name = ResolvePlayerName()
             if name then characterKey = string.lower(name) end
         end
         BindProfile(true)
-        api.SaveSettings()
+        settingsFile:RequestSave()
         RefreshConfigUI()
     end
     perCharCB:SetHandler("OnCheckChanged", perCharCB.OnCheckChanged)
@@ -1158,7 +1130,7 @@ CreateConfigWindow = function()
     buffScrollList:SetColumnHeight(1)
 
     function buffScrollList:OnPageChangedProc(curPageIdx)
-        FillBuffList(curPageIdx, searchEditBox:GetText())
+        FillBuffList(curPageIdx)
     end
 
     -- Count label (below list, left)
@@ -1191,15 +1163,16 @@ end
 ------------------------------------------------------------------------
 
 local function OnLoad()
-    settingsRoot = api.GetSettings("buff_dementia")
-    if type(settingsRoot) ~= "table" then settingsRoot = {} end
+    settingsRoot = settingsFile:Load()
 
-    -- The root table stays exactly as older versions wrote it and doubles as the
-    -- shared profile, so an existing install keeps its bar untouched. The two
-    -- new keys are additive and ignored by older versions.
+    -- The root table doubles as the shared profile
     ApplyDefaults(settingsRoot)
     if settingsRoot.per_character == nil then settingsRoot.per_character = false end
     if type(settingsRoot.characters) ~= "table" then settingsRoot.characters = {} end
+    settingsRoot.tracked_icons = DeepCopyGroups(settingsRoot.tracked_icons)
+    for _, profile in pairs(settingsRoot.characters) do
+        profile.tracked_icons = DeepCopyGroups(profile.tracked_icons)
+    end
 
     -- Start on the shared profile, then switch if per-character is enabled and
     -- the name happens to be readable already. OnUpdate retries otherwise.
@@ -1216,9 +1189,11 @@ local function OnLoad()
     barWindow:Show(true)
     barWindow:Clickable(true)
     barWindow:EnableDrag(true)
-    barWindow:AddAnchor("TOPLEFT", "UIParent", settings.x, settings.y)
+    PlaceBar()
+    pinLeft = PIN_SETTLE_MS
 
     function barWindow:OnDragStart()
+        pinLeft = nil
         barWindow:StartMoving()
         api.Cursor:ClearCursor()
         api.Cursor:SetCursorImage(CURSOR_PATH.MOVE, 0, 0)
@@ -1230,16 +1205,13 @@ local function OnLoad()
         local px, py = barWindow:GetOffset()
         settings.x = px
         settings.y = py
-        api.SaveSettings()
+        settingsFile:RequestSave()
     end
 
     barWindow:SetHandler("OnDragStart", barWindow.OnDragStart)
     barWindow:SetHandler("OnDragStop", barWindow.OnDragStop)
 
     BuildBar()
-
-    -- Init config
-    InitBuffData()
 
     -- Register ESC menu
     michaelClientLib:initializeMichaelClient()
@@ -1254,11 +1226,12 @@ end
 
 local function OnUnload()
     api.On("UPDATE", function() end)
+    settingsFile:Flush()
 
     -- Free bar icon widgets
     for i = 1, #iconSlots do
-        if iconSlots[i].timeLabel then api.Interface:Free(iconSlots[i].timeLabel) end
-        if iconSlots[i].icon then api.Interface:Free(iconSlots[i].icon) end
+        api.Interface:Free(iconSlots[i].timeLabel)
+        api.Interface:Free(iconSlots[i].icon)
     end
     iconSlots = {}
 
@@ -1287,7 +1260,7 @@ local function OnUnload()
     characterKey = nil
     configGroups = {}
     filteredBuffs = {}
-    allBuffs = {}
+    allBuffs = nil
     allBuffsById = {}
     ddsData = {}
     activeBuffs = {}
